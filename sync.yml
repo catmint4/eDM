@@ -1,0 +1,71 @@
+name: 同步電子報成效資料
+
+# 資料來源永遠是 Google Sheet，這個 Action 只負責「把 Sheet 的內容轉成乾淨的 csv/json
+# 放進 data/」。平常只要維護 Google Sheet 就好，不需要手動上傳任何檔案到 GitHub。
+#
+# 兩種觸發方式：
+# 1. 排程 — 每天 UTC 01:00（台北早上 9 點）自動跑一次
+#    為什麼要每天？電子報的開信與點擊是寄出後持續累積的，同一期隔兩週再看數字會不一樣；
+#    而且一個月會寄好幾檔（主題報 W1、好友報 W3，再加不定期的快報），
+#    若維持每月 1 號才跑，當月寄的信要等到下個月才看得到。
+# 2. 手動 — Actions 分頁按 "Run workflow"，貼完 Sheet 想馬上看結果就用這個
+on:
+  schedule:
+    - cron: "0 1 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # 沒設定 SHEET_ID 的話，下一步會抓到一個莫名其妙的網址然後噴奇怪的錯誤，
+      # 這裡先擋下來，錯誤訊息才看得懂。
+      - name: Check SHEET_ID
+        env:
+          SHEET_ID: ${{ vars.SHEET_ID }}
+        run: |
+          if [ -z "$SHEET_ID" ]; then
+            echo "::error::找不到 repo variable SHEET_ID。"
+            echo "::error::請到 Settings → Secrets and variables → Actions → Variables 新增，"
+            echo "::error::值是 Google Sheet 網址裡 /d/ 跟 /edit 中間那一串。"
+            exit 1
+          fi
+          echo "SHEET_ID 已設定（開頭 ${SHEET_ID:0:6}…）"
+
+      - name: Sync from Google Sheets
+        env:
+          SHEET_ID: ${{ vars.SHEET_ID }}
+        run: python scripts/sync_from_sheets.py
+
+      # 保險：產出的 csv 不該出現 @，出現就代表收件人信箱沒被雜湊掉，
+      # 這個 repo 是公開的，寧可讓 Action 失敗也不要把名單推上去。
+      - name: Check for leaked emails
+        run: |
+          if grep -l "@" data/links.csv data/sends.csv data/summary.json 2>/dev/null | grep -q .; then
+            echo "::error::data/ 裡偵測到 @ 符號，可能有收件人信箱沒被雜湊，已中止推送。"
+            grep -o "[A-Za-z0-9._%-]*@[A-Za-z0-9.-]*" data/links.csv | head -5
+            exit 1
+          fi
+          echo "個資檢查通過"
+
+      - name: Commit updated data
+        run: |
+          git config user.name "newsletter-bi-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data/
+          git diff --cached --quiet || git commit -m "同步電子報成效資料 $(date -u +%Y-%m-%d)"
+          git push
